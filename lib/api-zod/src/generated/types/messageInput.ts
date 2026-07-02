@@ -9,4 +9,6 @@
 export interface MessageInput {
   content: string;
   attachmentFileIds?: string[];
+  /** Base64 data URLs of images to include in the message */
+  imageDataUrls?: string[];
 }

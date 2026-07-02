@@ -1,18 +1,39 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import NotFound from '@/pages/not-found';
+import { Router as WouterRouter } from 'wouter';
+import { useState } from 'react';
+import { AnimatePresence } from 'framer-motion';
+import { SplashScreen } from '@/pages/SplashScreen';
+import { GoalSetup } from '@/pages/GoalSetup';
 import { ChatApp } from '@/pages/ChatApp';
-import { Route, Switch, Router as WouterRouter } from 'wouter';
 
 const queryClient = new QueryClient();
 
-function Router() {
+type Phase = 'splash' | 'goal' | 'chat';
+
+function AppShell() {
+  const [phase, setPhase] = useState<Phase>('splash');
+  const [goal, setGoal] = useState<number>(10);
+
+  const handleSplashDone = () => setPhase('goal');
+  const handleGoalSelect = (g: number) => { setGoal(g); setPhase('chat'); };
+  const handleGoHome = () => setPhase('goal');
+
   return (
-    <Switch>
-      <Route path="/" component={ChatApp} />
-      <Route component={NotFound} />
-    </Switch>
+    <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, '')}>
+      <AnimatePresence mode="wait">
+        {phase === 'splash' && (
+          <SplashScreen key="splash" onComplete={handleSplashDone} />
+        )}
+        {phase === 'goal' && (
+          <GoalSetup key="goal" onSelect={handleGoalSelect} />
+        )}
+        {phase === 'chat' && (
+          <ChatApp key={`chat-${goal}`} goal={goal} onGoHome={handleGoHome} />
+        )}
+      </AnimatePresence>
+    </WouterRouter>
   );
 }
 
@@ -20,9 +41,7 @@ function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
-        <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, '')}>
-          <Router />
-        </WouterRouter>
+        <AppShell />
         <Toaster />
       </TooltipProvider>
     </QueryClientProvider>

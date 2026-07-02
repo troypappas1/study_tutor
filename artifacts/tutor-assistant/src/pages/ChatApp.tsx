@@ -15,7 +15,14 @@ import { AchievementOverlay } from '@/components/AchievementOverlay';
 import { Zap, BookOpen, BrainCircuit } from 'lucide-react';
 import { motion } from 'framer-motion';
 
-export function ChatApp() {
+const CORRECT_TOKEN = '[CORRECT]';
+
+interface Props {
+  goal: number;
+  onGoHome: () => void;
+}
+
+export function ChatApp({ goal, onGoHome }: Props) {
   const queryClient = useQueryClient();
   const { data: config } = useGetChatConfig();
   const createSession = useCreateSession();
@@ -26,7 +33,7 @@ export function ChatApp() {
   useEffect(() => {
     if (!initRef.current) {
       initRef.current = true;
-      createSession.mutate({ data: { questionGoal: 10 } }, {
+      createSession.mutate({ data: { questionGoal: goal } }, {
         onSuccess: (data) => {
           setSessionId(data.id);
         }
@@ -34,8 +41,9 @@ export function ChatApp() {
     }
   }, []);
 
-  const { data: session } = useGetSession(sessionId!, { query: { enabled: !!sessionId } });
-  const { data: messages = [] } = useListMessages(sessionId!, { query: { enabled: !!sessionId } });
+  // Generated hooks already disable when id is null (enabled: id !== null && id !== undefined)
+  const { data: session } = useGetSession(sessionId as number);
+  const { data: messages = [] } = useListMessages(sessionId as number);
   
   const [streamingContent, setStreamingContent] = useState<string>('');
   const [isStreaming, setIsStreaming] = useState(false);
@@ -51,7 +59,7 @@ export function ChatApp() {
     }
   }, [messages.length, streamingContent, optimisticUserMsg]);
 
-  const handleSend = async (text: string, fileIds: string[] = []) => {
+  const handleSend = async (text: string, fileIds: string[] = [], imageDataUrls: string[] = []) => {
     if (!sessionId) return;
     
     setOptimisticUserMsg(text);
@@ -63,7 +71,7 @@ export function ChatApp() {
       const resp = await fetch(`${BASE_URL}/api/chat/sessions/${sessionId}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: text, attachmentFileIds: fileIds }),
+        body: JSON.stringify({ content: text, attachmentFileIds: fileIds, imageDataUrls }),
       });
       
       const reader = resp.body?.getReader();
@@ -84,7 +92,14 @@ export function ChatApp() {
           try {
             const json = JSON.parse(line.slice(6));
             if (json.content) {
-              setStreamingContent(prev => prev + json.content);
+              setStreamingContent(prev => {
+                const next = prev + json.content;
+                // Strip [CORRECT] token from the visible stream (token may be preceded by whitespace)
+                const trimmed = next.trimStart();
+                return trimmed.startsWith(CORRECT_TOKEN)
+                  ? trimmed.slice(CORRECT_TOKEN.length).trimStart()
+                  : next;
+              });
             }
             if (json.done) {
               queryClient.invalidateQueries({ queryKey: getListMessagesQueryKey(sessionId) });
@@ -112,14 +127,26 @@ export function ChatApp() {
   const assistantName = config?.assistantName || 'Adaptive Tutor';
 
   return (
-    <div className="flex flex-col h-[100dvh] bg-[#040b16] text-white font-sans overflow-hidden">
+    <motion.div
+      key="chat-app"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.4 }}
+      className="flex flex-col h-[100dvh] bg-[#040b16] text-white font-sans overflow-hidden"
+    >
       {/* Background glow effects */}
       <div className="fixed inset-0 pointer-events-none overflow-hidden z-0">
         <div className="absolute top-[-20%] left-[-10%] w-[60%] h-[60%] bg-indigo-600/10 blur-[140px] rounded-full mix-blend-screen" />
         <div className="absolute bottom-[-20%] right-[-10%] w-[60%] h-[60%] bg-blue-600/10 blur-[140px] rounded-full mix-blend-screen" />
       </div>
 
-      <TopBar sessionId={sessionId} assistantName={assistantName} />
+      <TopBar 
+        sessionId={sessionId} 
+        assistantName={assistantName} 
+        goal={goal}
+        onGoHome={onGoHome}
+      />
       
       <main className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-6 scrollbar-thin relative z-10" ref={scrollRef}>
         <div className="max-w-3xl mx-auto w-full pb-10">
@@ -197,6 +224,6 @@ export function ChatApp() {
       </div>
       
       <AchievementOverlay show={showAchievement} onDismiss={() => setShowAchievement(false)} />
-    </div>
+    </motion.div>
   );
 }

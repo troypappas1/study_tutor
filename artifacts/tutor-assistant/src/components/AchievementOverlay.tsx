@@ -37,13 +37,12 @@ function playAchievementSound() {
 
 export function AchievementOverlay({ show, onDismiss }: { show: boolean, onDismiss: () => void }) {
   useEffect(() => {
-    if (show) {
-      playAchievementSound();
-      const timer = setTimeout(() => {
-        onDismiss();
-      }, 4000);
-      return () => clearTimeout(timer);
-    }
+    if (!show) return;
+    playAchievementSound();
+    const timer = setTimeout(() => {
+      onDismiss();
+    }, 4000);
+    return () => clearTimeout(timer);
   }, [show, onDismiss]);
 
   return (

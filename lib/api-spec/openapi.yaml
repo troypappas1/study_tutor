@@ -246,6 +246,11 @@ components:
           type: array
           items:
             type: string
+        imageDataUrls:
+          type: array
+          items:
+            type: string
+          description: Base64 data URLs of images to include in the message
 
     Citation:
       type: object

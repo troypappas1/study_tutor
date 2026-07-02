@@ -89,7 +89,8 @@ export const SendMessageParams = zod.object({
 
 export const SendMessageBody = zod.object({
   "content": zod.string(),
-  "attachmentFileIds": zod.array(zod.string()).optional()
+  "attachmentFileIds": zod.array(zod.string()).optional(),
+  "imageDataUrls": zod.array(zod.string()).optional().describe('Base64 data URLs of images to include in the message')
 })
 
 export const SendMessageResponse = zod.unknown()

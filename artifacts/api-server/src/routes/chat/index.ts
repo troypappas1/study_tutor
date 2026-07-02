@@ -13,10 +13,16 @@ import {
   UploadFileParams,
 } from "@workspace/api-zod";
 import { openai, getConfig } from "../../lib/openai";
-import { logger } from "../../lib/logger";
 
 const router: IRouter = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
+
+const CORRECT_TOKEN = "[CORRECT]";
+
+// Appended to every system instruction so the model signals correct answers
+const CORRECT_SIGNAL_INSTRUCTION = `
+
+IMPORTANT BEHAVIORAL RULE: You are a Socratic tutor. You ask questions to guide the student. When a student's reply correctly answers a specific question YOU previously asked them, you MUST begin your response with the exact token ${CORRECT_TOKEN} followed by a single space. Do NOT use this token in any other situation — not when they ask you a question, not when they make a statement, only when they correctly answer one of YOUR questions. This token will be stripped before the student sees it.`;
 
 // GET /chat/config
 router.get("/chat/config", async (_req, res): Promise<void> => {
@@ -100,10 +106,10 @@ router.post("/chat/sessions/:id/messages", async (req, res): Promise<void> => {
   }
 
   const sessionId = params.data.id;
-  const { content, attachmentFileIds = [] } = body.data;
+  const { content, attachmentFileIds = [], imageDataUrls = [] } = body.data;
   const config = getConfig();
 
-  // Fetch session for previous_response_id
+  // Fetch session for previous_response_id and current progress
   const [session] = await db
     .select()
     .from(sessionsTable)
@@ -133,31 +139,52 @@ router.post("/chat/sessions/:id/messages", async (req, res): Promise<void> => {
   };
 
   try {
-    // Build input - with or without attachments
-    type MessageInput = {
+    // Build user content parts — text plus any images
+    type ContentPart =
+      | { type: "input_text"; text: string }
+      | { type: "input_image"; image_url: string };
+
+    const contentParts: ContentPart[] = [{ type: "input_text", text: content }];
+    for (const url of imageDataUrls) {
+      contentParts.push({ type: "input_image", image_url: url });
+    }
+
+    const hasImages = imageDataUrls.length > 0;
+    const hasAttachments = attachmentFileIds.length > 0;
+
+    // Build the input message
+    type UserMessage = {
       role: "user";
-      content: string;
+      content: string | ContentPart[];
       attachments?: Array<{ file_id: string; tools: Array<{ type: string }> }>;
     };
 
-    const inputMessage: MessageInput = {
+    const inputMessage: UserMessage = {
       role: "user",
-      content,
+      content: hasImages ? contentParts : content,
     };
 
-    if (attachmentFileIds.length > 0) {
+    if (hasAttachments) {
       inputMessage.attachments = attachmentFileIds.map((fid) => ({
         file_id: fid,
         tools: [{ type: "file_search" }],
       }));
     }
 
-    const inputPayload = attachmentFileIds.length > 0 ? [inputMessage] : content;
+    // Use array form when we have extra content or attachments; scalar string otherwise
+    const inputPayload =
+      hasImages || hasAttachments ? [inputMessage] : content;
+
+    // System instructions with correct-answer signaling rule appended
+    const instructions = config.assistant_instructions + CORRECT_SIGNAL_INSTRUCTION;
+
+    // Determine model — use gpt-4o when images are present (vision capable)
+    const model = hasImages ? "gpt-4o" : config.model;
 
     // Call OpenAI Responses API with streaming
     const stream = await openai.responses.create({
-      model: config.model,
-      instructions: config.assistant_instructions,
+      model,
+      instructions,
       input: inputPayload as Parameters<typeof openai.responses.create>[0]["input"],
       tools: [
         {
@@ -187,10 +214,17 @@ router.post("/chat/sessions/:id/messages", async (req, res): Promise<void> => {
         const response = (event as { response?: { id?: string; output?: unknown[] } }).response;
         responseId = response?.id ?? "";
 
+        // Detect whether this response is marking a correct answer
+        const isCorrect = fullText.trimStart().startsWith(CORRECT_TOKEN);
+        // Strip the token from the version stored in the DB so history is clean
+        const cleanText = isCorrect
+          ? fullText.trimStart().slice(CORRECT_TOKEN.length).trimStart()
+          : fullText;
+
         // Extract citations
         type Annotation = { type: string; filename?: string; quote?: string };
-        type ContentPart = { type: string; annotations?: Annotation[] };
-        type OutputItem = { type: string; content?: ContentPart[] };
+        type ContentPartR = { type: string; annotations?: Annotation[] };
+        type OutputItem = { type: string; content?: ContentPartR[] };
 
         const citations: Array<{ filename: string; quote: string | null }> = [];
         const output = (response?.output ?? []) as OutputItem[];
@@ -199,13 +233,13 @@ router.post("/chat/sessions/:id/messages", async (req, res): Promise<void> => {
             for (const part of item.content ?? []) {
               if (part.type === "output_text") {
                 for (const ann of part.annotations ?? []) {
-                  if (ann.type === "file_citation") {
-                    const exists = citations.some((c) => c.filename === ann.filename);
-                    if (!exists && ann.filename) {
-                      citations.push({
-                        filename: ann.filename,
-                        quote: ann.quote ?? null,
-                      });
+                  if (ann.type === "file_citation" && ann.filename) {
+                    const key = `${ann.filename}::${ann.quote ?? ""}`;
+                    const exists = citations.some(
+                      (c) => `${c.filename}::${c.quote ?? ""}` === key
+                    );
+                    if (!exists) {
+                      citations.push({ filename: ann.filename, quote: ann.quote ?? null });
                     }
                   }
                 }
@@ -214,10 +248,14 @@ router.post("/chat/sessions/:id/messages", async (req, res): Promise<void> => {
           }
         }
 
-        // Increment question count
-        const newCount = session.questionsAnswered + 1;
-        // Only unlock on the exact crossing — not on every subsequent response
+        // Only increment questionsAnswered when the student answered correctly
+        const newCount = isCorrect
+          ? session.questionsAnswered + 1
+          : session.questionsAnswered;
+
+        // Achievement unlocks only on the threshold crossing
         const achievementUnlocked =
+          isCorrect &&
           session.questionGoal != null &&
           session.questionsAnswered < session.questionGoal &&
           newCount >= session.questionGoal;
@@ -231,15 +269,15 @@ router.post("/chat/sessions/:id/messages", async (req, res): Promise<void> => {
           })
           .where(eq(sessionsTable.id, sessionId));
 
-        // Save assistant message
+        // Save clean assistant message (no [CORRECT] token)
         await db.insert(messagesTable).values({
           sessionId,
           role: "assistant",
-          content: fullText,
+          content: cleanText,
           citations: citations.length > 0 ? citations : null,
         });
 
-        sendEvent({ done: true, citations, achievementUnlocked });
+        sendEvent({ done: true, citations, achievementUnlocked, correctAnswer: isCorrect });
       }
     }
   } catch (err) {
@@ -282,7 +320,7 @@ router.patch("/chat/sessions/:id/progress", async (req, res): Promise<void> => {
   res.json(session);
 });
 
-// POST /chat/sessions/:id/files (multipart)
+// POST /chat/sessions/:id/files (multipart — docs/PDFs → OpenAI files API)
 router.post(
   "/chat/sessions/:id/files",
   upload.single("file"),
@@ -299,7 +337,6 @@ router.post(
     }
 
     try {
-      // Copy into a clean ArrayBuffer to satisfy strict BlobPart typing
       const ab = req.file.buffer.buffer.slice(
         req.file.buffer.byteOffset,
         req.file.buffer.byteOffset + req.file.buffer.byteLength,
